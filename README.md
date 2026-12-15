@@ -9,6 +9,20 @@ Use Aegis to check a tool call before running it and screen the result before re
 | Claude Agent SDK | [PreToolUse and PostToolUse hooks](#claude-agent-sdk) |
 | Claude Code or Codex | [Install the assistant plugin](plugins/aegis/README.md) with an invitation code. No Python package installation is needed. |
 
+## Which keys do I need?
+
+- **Python gateway client** — register an agent under **Agents** in the Aegis
+  dashboard and save its one-time `AEGIS_API_KEY`. This key authorizes gateway
+  checks. A gateway-only client needs no model provider key.
+- **OpenAI Agents or Claude Agent SDK** — configure model access separately in
+  the agent runtime using [OpenAI](https://platform.openai.com/api-keys) or
+  [Claude](https://platform.claude.com/keys/api-keys) credentials as applicable.
+  Model calls can incur provider charges.
+- **Claude Code or Codex plugin** — use the invitation code from the Aegis
+  administrator and your usual host sign-in.
+- **Platform operators** — configure [Jev and other platform keys](https://github.com/piranav/aegis-platform-oss#prerequisites-and-api-keys)
+  on the server. Never distribute those keys to agents or plugin users.
+
 ## Install
 
 Use Python 3.11+ in a virtual environment. From this checkout, choose the command for your runtime.
