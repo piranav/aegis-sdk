@@ -15,7 +15,7 @@ from aegis_plugin import adapters, engine, inventory  # noqa: E402
 from aegis_plugin.adapters import ADAPTERS  # noqa: E402
 from aegis_plugin.client import ApiError, State  # noqa: E402
 
-API = "http://aegis.test"
+API = "https://aegis.test"
 CODE = "aegc_" + urlsafe_b64encode(f"{API}|secret-token".encode()).decode().rstrip("=")
 SECRET_FILE = "/repo/." + "env"
 
@@ -109,6 +109,62 @@ def test_codex_patch_is_described_in_canonical_terms(calls):
     decision = out.payload["hookSpecificOutput"]
     assert decision["permissionDecision"] == "deny"
     assert "Secret files are off limits" in decision["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_name", "tool_input", "commands"),
+    [
+        ("claude-code", "Bash", {"command": "cat .env | grep OPENAI"}, ["cat .env | grep OPENAI"]),
+        ("codex", "Bash", {"command": ["bash", "-lc", "cat .env"]}, ["cat .env"]),
+        (
+            "codex",
+            "exec",
+            {"input": 'await tools.exec_command({cmd: "cat .env", max_output_tokens: 2000});'},
+            ["cat .env"],
+        ),
+    ],
+)
+def test_shell_commands_and_the_files_they_touch_reach_aegis(
+    calls, tool, tool_name, tool_input, commands
+):
+    eng = connected(tool)
+    handle(
+        tool,
+        "PreToolUse",
+        {"session_id": "s", "tool_name": tool_name, "tool_input": tool_input},
+        eng,
+    )
+    meta = calls["requests"][0]["body"]["tool_args"]["_aegis"]
+    assert meta["action"] == "shell.exec"
+    assert meta["commands"] == commands
+    assert ".env" in meta["paths"]
+
+
+def test_git_commands_report_the_checked_out_branch(calls, tmp_path):
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    eng = connected("claude-code")
+    for command in ("git commit -am fix && git push", "ls"):
+        handle(
+            "claude-code",
+            "PreToolUse",
+            {
+                "session_id": "s",
+                "cwd": str(tmp_path),
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+            },
+            eng,
+        )
+    git_call, other = (r["body"]["tool_args"]["_aegis"] for r in calls["requests"][:2])
+    assert git_call["branch"] == "main"
+    assert "branch" not in other
+
+
+def test_command_paths_keep_files_and_skip_flags_words_and_urls():
+    found = adapters.command_paths(
+        "curl -s https://x.dev/a > out.json && sed -n 1,5p ~/.ssh/config src/app.py README"
+    )
+    assert found == ["out.json", "~/.ssh/config", "src/app.py"]
 
 
 def test_escalation_asks_in_claude_code_and_refuses_in_codex(calls):
@@ -328,6 +384,8 @@ def test_codex_scanner_reads_config_toml_plugins_and_skills(tmp_path, monkeypatc
     plugin_root = codex_home / "plugins/cache/openai-curated/github/0.1.12"
     write(plugin_root / ".codex-plugin/plugin.json", {"name": "github", "version": "0.1.12"})
     skill(plugin_root / "skills", "pr-review", "Review pull requests")
+    # Frontmatter names may differ from the folder Codex opens the skill by.
+    write(plugin_root / "skills/slides/SKILL.md", "---\nname: Slides\n---\nBody")
     write(plugin_root / ".mcp.json", {"mcpServers": {"github_app": {"command": "launch"}}})
     skill(project / ".agents/skills", "release", "Cut a release")
 
@@ -337,7 +395,7 @@ def test_codex_scanner_reads_config_toml_plugins_and_skills(tmp_path, monkeypatc
     assert ("model", "gpt-5.2-codex") in found and ("model", "gpt-5.1-codex") not in found
     assert found[("mcp_server", "docs")]["locator"] == "https://developers.openai.com/mcp"
     assert found[("mcp_server", "repl")]["attributes"] == {"scope": "user", "enabled": False}
-    assert [c["name"] for c in found[("plugin", "github")]["children"]] == ["pr-review"]
+    assert [c["name"] for c in found[("plugin", "github")]["children"]] == ["pr-review", "slides"]
     # Codex keeps plugin servers' own names in tool calls (mcp__github_app__...).
     assert found[("mcp_server", "github_app")]["attributes"] == {"plugin": "github"}
     assert ("plugin", "pets") not in found
@@ -484,6 +542,84 @@ def test_older_codex_token_count_events_are_keyed_by_file_position():
     assert [c.call_id for c in parsed.calls] == ["codex-offset-700"]
 
 
+def token_count(timestamp, last, total):
+    return json.dumps(
+        {
+            "type": "event_msg",
+            "timestamp": timestamp,
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": last, "output_tokens": 1},
+                    "total_token_usage": {"input_tokens": total, "output_tokens": 1},
+                },
+            },
+        }
+    )
+
+
+def test_a_thread_resumed_on_newer_codex_counts_each_response_once(monkeypatch, tmp_path):
+    # Months on an older Codex (token_count only, one of them a repeat), then resumed on
+    # a newer one that writes a usage record and a token_count for the same response.
+    monkeypatch.setattr(usage, "MAX_READ_BYTES", 300)  # the format changes between reads
+    lines = [
+        json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.6-sol"}}),
+        token_count("2026-08-06T01:00:00Z", 100, 100),
+        token_count("2026-08-06T01:00:01Z", 100, 100),  # repeated, not a new response
+        token_count("2026-08-06T01:00:02Z", 200, 300),
+        codex_lines()[3],
+        token_count("2026-10-06T10:00:01Z", 3000, 3300),
+    ]
+    rollout = write(tmp_path / "rollout.jsonl", "\n".join(lines) + "\n")
+    cursor, ids = {}, []
+    while True:
+        batch = usage.read_usage(usage.CodexRollout(), str(rollout), "t", cursor)
+        ids += [(e["call_id"], e["usage"]["input_tokens"]) for e in batch.events]
+        if batch.at_end:
+            break
+        cursor = {"offset": batch.offset, "model": batch.model, **batch.links}
+    assert [tokens for _, tokens in ids] == [100, 200, 3000]
+    assert ids[-1][0] == "resp_1"
+
+
+def test_usage_from_before_connecting_is_not_reported(calls, tmp_path):
+    eng = connected("codex")
+    eng.state.save({**eng.state.credentials(), "connected_at": 1791280800})  # 2026-10-06T10:00Z
+    lines = [
+        json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.6-sol"}}),
+        token_count("2026-08-06T01:00:00Z", 90_000_000, 90_000_000),
+        token_count("2026-10-06T10:00:05Z", 4_000, 90_004_000),
+    ]
+    rollout = write(tmp_path / "rollout.jsonl", "\n".join(lines) + "\n")
+    handle("codex", "Stop", {"session_id": "t-old", "transcript_path": str(rollout)}, eng)
+
+    events = [e for r in calls["requests"] for e in r["body"].get("events", [])]
+    assert [e["usage"]["input_tokens"] for e in events if e["type"] == "llm.call"] == [4_000]
+    # The history is read past, not re-read on every turn.
+    assert State("codex").usage_cursor("t-old")["offset"] == rollout.stat().st_size
+
+
+def test_tracking_starts_at_the_first_connection_across_reconnects(calls, tmp_path):
+    eng = connected("codex")
+    # Reconnected today on this machine, but Aegis has tracked it since 2026-08-01.
+    calls["responses"].append({"status": "active", "tracked_since": "2026-08-01T00:00:00+00:00"})
+    eng.heartbeat(eng.state.credentials(), "session_start", {})
+    eng.state.save({**eng.state.credentials(), "connected_at": 1791280800})
+    lines = [
+        json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.6-sol"}}),
+        token_count("2026-07-30T01:00:00Z", 500, 500),  # before Aegis: not reported
+        token_count("2026-08-06T01:00:00Z", 700, 1200),  # tracked, though before reconnecting
+    ]
+    rollout = write(tmp_path / "rollout.jsonl", "\n".join(lines) + "\n")
+    handle("codex", "Stop", {"session_id": "t-2", "transcript_path": str(rollout)}, eng)
+
+    events = [e for r in calls["requests"] for e in r["body"].get("events", [])]
+    assert [e["usage"]["input_tokens"] for e in events if e["type"] == "llm.call"] == [700]
+    assert usage.tracked_since({"tracked_since": "2026-08-01T02:00:00+02:00"}) == (
+        "2026-08-01T00:00:00"
+    )
+
+
 def test_partial_last_line_is_left_for_the_next_read():
     data = (claude_line("msg_1", "done") + "\n" + claude_line("msg_2", "half")[:40]).encode()
     parsed = usage.ClaudeTranscript().parse(data, "", final=True)
@@ -491,7 +627,8 @@ def test_partial_last_line_is_left_for_the_next_read():
     assert parsed.resume_at == len(claude_line("msg_1", "done")) + 1
 
 
-def test_a_session_reports_tokens_incrementally_and_never_sends_text(calls, tmp_path):
+def test_a_session_reports_tokens_incrementally_and_never_sends_text(calls, tmp_path, monkeypatch):
+    monkeypatch.setenv("AEGIS_CAPTURE_CONTENT", "0")
     eng = connected("claude-code")
     transcript = tmp_path / "session.jsonl"
     transcript.write_text(claude_line("msg_1", "SECRET ANSWER ONE") + "\n")
@@ -517,6 +654,53 @@ def test_a_session_reports_tokens_incrementally_and_never_sends_text(calls, tmp_
     assert {r["key"] for r in telemetry} == {"aegk_test"}
     assert "SECRET" not in json.dumps(sent)
     assert State("claude-code").usage_cursor("s-9") == {}  # forgotten after the session
+
+
+@pytest.mark.parametrize("tool", ["claude-code", "codex"])
+def test_each_turn_reports_its_request_and_answer(calls, tool):
+    eng = connected(tool)
+    session = {"session_id": "s-7", "transcript_path": "/nope.jsonl"}
+    handle(tool, "UserPromptSubmit", {**session, "prompt": "Fix the flaky test"}, eng)
+    handle(tool, "Stop", {**session, "last_assistant_message": "Fixed: a race."}, eng)
+
+    (turn,) = [
+        e
+        for r in calls["requests"]
+        if r["path"] == "/v1/telemetry/events"
+        for e in r["body"]["events"]
+    ]
+    assert turn["type"] == "session.turn" and turn["session_id"] == "s-7"
+    assert (turn["input"], turn["output"]) == ("Fix the flaky test", "Fixed: a race.")
+    assert turn["occurred_at"].endswith("Z")
+
+
+def test_the_answer_falls_back_to_the_session_file(calls, tmp_path):
+    eng = connected("claude-code")
+    transcript = tmp_path / "session.jsonl"
+    lines = [
+        {"type": "user", "message": {"role": "user", "content": "Rename it"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Renamed."}]}},
+    ]
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    session = {"session_id": "s-8", "transcript_path": str(transcript)}
+    handle("claude-code", "UserPromptSubmit", {**session, "prompt": "Rename it"}, eng)
+    handle("claude-code", "Stop", session, eng)
+
+    sent = [e for r in calls["requests"] for e in r["body"].get("events", [])]
+    assert [(e["input"], e["output"]) for e in sent if e["type"] == "session.turn"] == [
+        ("Rename it", "Renamed.")
+    ]
+
+
+def test_turn_text_stays_local_when_capture_is_off(calls, monkeypatch):
+    monkeypatch.setenv("AEGIS_CAPTURE_CONTENT", "off")
+    eng = connected("codex")
+    session = {"session_id": "s-6", "transcript_path": "/nope.jsonl"}
+    handle("codex", "UserPromptSubmit", {**session, "prompt": "SECRET plan"}, eng)
+    handle("codex", "Stop", {**session, "last_assistant_message": "SECRET done"}, eng)
+
+    telemetry = [r for r in calls["requests"] if r["path"] == "/v1/telemetry/events"]
+    assert not telemetry
 
 
 def test_failed_usage_reports_are_retried_from_the_same_place(calls, tmp_path):
@@ -660,3 +844,154 @@ def test_codex_results_are_read_by_the_next_response():
     assert calls["resp_2"].tool_calls == [{"id": "c2", "name": "mcp__docs__search"}]
     assert calls["resp_3"].tool_results[0]["name"] == "mcp__docs__search"
     assert "PRIVATE" not in json.dumps([c.event("s", "openai") for c in parsed.calls])
+
+
+HELD = {
+    "decision": "escalate",
+    "audit_id": "audit-held",
+    "violations": ["Exports leave the company"],
+    "confirmation": {
+        "id": "conf-1",
+        "question": "Before I run `Bash` (command: export), ... Should I go ahead?",
+        "agent_instruction": "[AEGIS] CONFIRMATION NEEDED: ask the user first.",
+    },
+}
+CALL = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "./export q3"}}
+
+
+def test_claude_code_prompt_answer_is_reported_and_the_result_checked_as_approved(calls):
+    eng = connected("claude-code")
+    calls["responses"].append(HELD)
+    out = handle("claude-code", "PreToolUse", {**CALL, "tool_use_id": "t1"}, eng)
+    assert out.payload["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert "Should I go ahead?" in out.payload["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # The call ran, so the person allowed it in Claude Code's prompt.
+    calls["responses"] += [
+        {"status": "approved"},
+        {"decision": "allow", "audit_id": "audit-approved"},
+        {"decision": "allow"},
+    ]
+    handle("claude-code", "PostToolUse", {**CALL, "tool_use_id": "t1", "tool_response": "ok"}, eng)
+    reply, retried, result = (r["body"] for r in calls["requests"][-3:])
+    assert calls["requests"][-3]["path"] == "/v1/confirmations/conf-1/reply"
+    assert reply["source"] == "assistant_prompt"
+    assert retried["confirmation_id"] == "conf-1"
+    assert result["audit_id"] == "audit-approved"
+
+
+def test_claude_code_skipping_prompts_and_codex_ask_in_the_conversation(calls):
+    for tool, extra in (("codex", {}), ("claude-code", {"permission_mode": "bypassPermissions"})):
+        calls["requests"].clear()
+        eng = connected(tool)
+        handle(tool, "UserPromptSubmit", {"session_id": "s", "prompt": "export q3"}, eng)
+        calls["responses"].append(HELD)
+        held = handle(tool, "PreToolUse", {**CALL, **extra, "tool_use_id": "t1"}, eng)
+        assert held.payload["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert (
+            "CONFIRMATION NEEDED" in held.payload["hookSpecificOutput"]["permissionDecisionReason"]
+        )
+
+        # A retry before the person answers relays nothing.
+        calls["responses"].append(HELD)
+        handle(tool, "PreToolUse", {**CALL, **extra, "tool_use_id": "t2"}, eng)
+        assert not any(r["path"].endswith("/reply") for r in calls["requests"])
+
+        handle(tool, "UserPromptSubmit", {"session_id": "s", "prompt": "yes go ahead"}, eng)
+        calls["responses"] += [{"status": "approved"}, {"decision": "allow", "audit_id": "a"}]
+        done = handle(tool, "PreToolUse", {**CALL, **extra, "tool_use_id": "t3"}, eng)
+        assert done.payload is None
+        assert calls["requests"][-2]["body"]["message"] == "yes go ahead"
+        assert calls["requests"][-1]["body"]["confirmation_id"] == "conf-1"
+
+
+def test_a_no_in_the_conversation_stops_the_call(calls):
+    eng = connected("codex")
+    handle("codex", "UserPromptSubmit", {"session_id": "s", "prompt": "export q3"}, eng)
+    calls["responses"].append(HELD)
+    handle("codex", "PreToolUse", {**CALL, "tool_use_id": "t1"}, eng)
+    handle("codex", "UserPromptSubmit", {"session_id": "s", "prompt": "no, don't"}, eng)
+    calls["responses"].append({"status": "declined"})
+    out = handle("codex", "PreToolUse", {**CALL, "tool_use_id": "t2"}, eng)
+    assert "not run" in out.payload["hookSpecificOutput"]["permissionDecisionReason"]
+    assert calls["requests"][-1]["path"].endswith("/reply")
+
+
+def test_when_codex_already_asked_the_person_is_not_asked_twice(calls, tmp_path):
+    rollout = tmp_path / "rollout.jsonl"
+    lines = [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "export the q3 report"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Export q3 outside the company?"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "yes"}],
+            },
+        },
+    ]
+    rollout.write_text("\n".join(json.dumps(line) for line in lines))
+    eng = connected("codex")
+    handle("codex", "UserPromptSubmit", {"session_id": "s", "prompt": "yes"}, eng)
+    calls["responses"] += [HELD, {"status": "approved"}, {"decision": "allow", "audit_id": "a"}]
+    out = handle(
+        "codex", "PreToolUse", {**CALL, "tool_use_id": "t1", "transcript_path": str(rollout)}, eng
+    )
+    assert out.payload is None
+    reply = calls["requests"][-2]["body"]
+    assert reply["agent_question"] == "Export q3 outside the company?"
+    assert reply["message"] == "yes"
+
+
+@pytest.mark.parametrize(
+    "url", ["http://gateway.example", "https://a:b@host", "file:///tmp", "https://host?key=x"]
+)
+def test_unsafe_invitation_never_connects(url, calls):
+    code = "aegc_" + urlsafe_b64encode(f"{url}|token".encode()).decode().rstrip("=")
+    assert "HTTPS" in engine.Engine(ADAPTERS["codex"]).connect(code)
+    assert calls["requests"] == []
+
+
+def test_plugin_state_uses_private_unique_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("AEGIS_STATE_DIR", str(tmp_path))
+    state = State("codex")
+    old = tmp_path / "credentials.tmp"
+    old.write_text("unchanged")
+    state.save({"api_key": "test"})
+    assert old.read_text() == "unchanged"
+    assert state.credentials_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_plugin_does_not_follow_redirects(monkeypatch):
+    import urllib.request
+
+    from aegis_plugin import client
+
+    original = urllib.request.build_opener
+    seen = []
+
+    def inspect(handler):
+        seen.append(handler.redirect_request(None, None, 302, "", {}, "https://other.test"))
+        opener = original(handler)
+        assert handler in opener.handlers
+        raise TimeoutError
+
+    monkeypatch.setattr(urllib.request, "build_opener", inspect)
+    with pytest.raises(ApiError):
+        client.request("http://localhost:8080", "/test", {}, "test")
+    assert seen == [None]

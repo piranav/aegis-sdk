@@ -45,7 +45,7 @@ async def test_openai_gateway_guardrails_call_dashboard_api() -> None:
         return httpx.Response(404, json={"detail": "not found"})
 
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_dashboard_key",
         transport=httpx.MockTransport(handler),
     )
@@ -71,7 +71,7 @@ async def test_openai_gateway_guardrails_call_dashboard_api() -> None:
 @pytest.mark.asyncio
 async def test_openai_gateway_guardrail_rejects_gateway_errors() -> None:
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_disabled",
         transport=httpx.MockTransport(
             lambda request: httpx.Response(401, json={"detail": "Invalid API key"})
@@ -155,7 +155,7 @@ async def test_escalated_call_asks_the_user_and_runs_after_their_yes() -> None:
         return httpx.Response(200, json=held)
 
     client = AegisGatewayClient(
-        "http://aegis.test", "aegk_key", transport=httpx.MockTransport(handler)
+        "https://aegis.test", "aegk_key", transport=httpx.MockTransport(handler)
     )
     guardrail = make_aegis_gateway_guardrail(client)
     agent = Agent(name="support-agent", instructions="Test agent")
@@ -203,7 +203,7 @@ async def test_when_the_agent_already_asked_the_user_is_not_asked_twice() -> Non
         )
         return httpx.Response(200, json=held)
 
-    client = AegisGatewayClient("http://aegis.test", "k", transport=httpx.MockTransport(handler))
+    client = AegisGatewayClient("https://aegis.test", "k", transport=httpx.MockTransport(handler))
     guardrail = make_aegis_gateway_guardrail(client)
     context = _tool_context()
     context.turn_input = [

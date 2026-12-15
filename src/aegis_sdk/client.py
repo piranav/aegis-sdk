@@ -55,6 +55,17 @@ class AegisGatewayClient:
         if client is not None and transport is not None:
             raise ValueError("Pass either client or transport, not both")
 
+        url = httpx.URL(base_url)
+        local = url.scheme == "http" and url.host in {"localhost", "127.0.0.1", "::1"}
+        if (
+            not url.host
+            or (url.scheme != "https" and not local)
+            or url.userinfo
+            or url.query
+            or url.fragment
+            or "\\" in base_url
+        ):
+            raise ValueError("Use HTTPS or loopback HTTP without credentials, query or fragment")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self._owns_client = client is None
@@ -191,6 +202,7 @@ class AegisGatewayClient:
                 method,
                 f"{self.base_url}{path}",
                 headers=headers,
+                follow_redirects=False,
                 **kwargs,
             )
         except httpx.TimeoutException as exc:
@@ -201,7 +213,7 @@ class AegisGatewayClient:
             raise AegisGatewayError(
                 f"Aegis gateway request failed calling {path}: {exc}",
             ) from exc
-        if response.is_error:
+        if not response.is_success:
             raise AegisGatewayError(
                 _error_message(response),
                 status_code=response.status_code,
@@ -218,7 +230,8 @@ def _action_payload(action: ActionContext | Mapping[str, Any]) -> dict[str, Any]
 
 def _error_message(response: httpx.Response) -> str:
     try:
-        detail = response.json().get("detail")
+        payload = response.json()
+        detail = payload.get("detail") if isinstance(payload, dict) else None
     except ValueError:
         detail = None
     if isinstance(detail, str) and detail:

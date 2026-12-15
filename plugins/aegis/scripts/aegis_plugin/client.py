@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from base64 import urlsafe_b64decode
 from pathlib import Path
@@ -25,9 +27,35 @@ class ApiError(Exception):
         return self.status in (401, 403)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _validate_gateway(api_url: str) -> None:
+    url = urllib.parse.urlsplit(api_url)
+    local = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not url.hostname
+        or (url.scheme != "https" and not local)
+        or url.username is not None
+        or url.query
+        or url.fragment
+        or "\\" in api_url
+        or any(c.isspace() for c in api_url)
+    ):
+        raise ValueError(
+            "Use HTTPS for Aegis or HTTP on loopback without credentials, query or fragment"
+        )
+
+
 def request(
     api_url: str, path: str, body: dict, key: str | None = None, method: str = "POST"
 ) -> dict:
+    try:
+        _validate_gateway(api_url)
+    except ValueError as exc:
+        raise ApiError(403, str(exc)) from None
     headers = {"Content-Type": "application/json", "User-Agent": f"aegis-plugin/{VERSION}"}
     if key:
         headers["X-API-Key"] = key
@@ -35,15 +63,21 @@ def request(
         api_url.rstrip("/") + path, data=json.dumps(body).encode(), headers=headers, method=method
     )
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=TIMEOUT) as response:
             raw = response.read()
-            return json.loads(raw) if raw else {}
+            data = json.loads(raw) if raw else {}
+            if not isinstance(data, dict):
+                raise ApiError(0, "Invalid gateway response")
+            return data
     except urllib.error.HTTPError as exc:
         try:
-            detail = json.loads(exc.read()).get("detail", exc.reason)
+            data = json.loads(exc.read())
+            detail = data.get("detail", exc.reason) if isinstance(data, dict) else exc.reason
         except ValueError:
             detail = exc.reason
         raise ApiError(exc.code, str(detail)) from None
+    except ValueError:
+        raise ApiError(0, "Invalid gateway response") from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ApiError(0, f"Aegis is unreachable: {exc}") from None
 
@@ -57,7 +91,19 @@ def decode_code(code: str) -> str:
     api_url, _, token = decoded.rpartition("|")
     if not api_url or not token:
         raise ValueError("The connection code is incomplete; copy it again from your invite.")
+    _validate_gateway(api_url)
     return api_url
+
+
+def _save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 class State:
@@ -76,12 +122,7 @@ class State:
             return None
 
     def save(self, data: dict) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = self.credentials_path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            json.dump(data, handle)
-        os.replace(tmp, self.credentials_path)
+        _save_json(self.credentials_path, data)
 
     def forget(self) -> None:
         self.credentials_path.unlink(missing_ok=True)
@@ -107,26 +148,33 @@ class State:
         path = self.dir / "inventory.json"
         digests = read_json_file(path)
         digests[scope] = digest
-        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(digests))
-        os.replace(tmp, path)
+        _save_json(path, digests)
 
     def usage_cursor(self, session_id: str) -> dict:
         return read_json_file(self.dir / "usage" / f"{_safe(session_id)}.json")
 
     def save_usage_cursor(self, session_id: str, cursor: dict) -> None:
         folder = self.dir / "usage"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = folder / f"{_safe(session_id)}.json"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cursor))
-        os.replace(tmp, path)
+        _save_json(folder / f"{_safe(session_id)}.json", cursor)
 
     def forget_usage_cursor(self, session_id: str) -> None:
         (self.dir / "usage" / f"{_safe(session_id)}.json").unlink(missing_ok=True)
 
+    # Questions waiting on the person's answer (see Engine.confirm), and their latest
+    # prompt, which may be that answer. One file per session.
+
+    def _confirmations_path(self, session_id: str) -> Path:
+        return self.dir / "confirmations" / f"{_safe(session_id)}.json"
+
+    def confirmations(self, session_id: str) -> dict:
+        return read_json_file(self._confirmations_path(session_id))
+
+    def save_confirmations(self, session_id: str, data: dict) -> None:
+        path = self._confirmations_path(session_id)
+        _save_json(path, data)
+
     def clear_session(self, session_id: str) -> None:
+        self._confirmations_path(session_id).unlink(missing_ok=True)
         folder = self.pending / _safe(session_id)
         if folder.is_dir():
             for child in folder.iterdir():

@@ -20,3 +20,11 @@ context and use opaque identifiers rather than personal data.
 
 Report suspected issues privately to the repository owner. Do not include active
 credentials or sensitive action/result content in public issues.
+
+## Assistant plugins
+
+Use only invitations from a verified administrator. A connection code includes a gateway address. The plugin requires HTTPS for remote connections and refuses redirects. Treat invitation codes, host history and the state directory as sensitive. Keep the default per-assistant directory private. If overriding AEGIS_STATE_DIR, use a separate private directory for each assistant.
+
+A connected plugin sends account and machine metadata, inventory, prompts, tool inputs, results and usage to the gateway. AEGIS_CAPTURE_CONTENT=0 disables session turn previews only. Local confirmation state can contain prompt text even with previews disabled. Interrupted sessions may leave files behind.
+
+An absent, disabled or disconnected hook cannot enforce rules. Administrators should manage installation, check host permissions and select blocking behavior during outages where required. A post-tool decision cannot reverse side effects. For a lost device or suspected exposure revoke the subscription on the server.

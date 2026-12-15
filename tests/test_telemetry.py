@@ -212,7 +212,7 @@ def test_client_sends_telemetry_batches_with_the_agent_key() -> None:
         return httpx.Response(202, json={"accepted": 1, "duplicates": 0, "rejected": []})
 
     client = AegisGatewayClient(
-        "http://aegis.test", "aegk_key", transport=httpx.MockTransport(handler)
+        "https://aegis.test", "aegk_key", transport=httpx.MockTransport(handler)
     )
     result = client.send_telemetry([start_event(1).to_payload()])
 
@@ -225,7 +225,7 @@ def test_client_sends_telemetry_batches_with_the_agent_key() -> None:
 def test_from_client_delivers_through_the_gateway() -> None:
     received = []
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_key",
         transport=httpx.MockTransport(
             lambda request: (

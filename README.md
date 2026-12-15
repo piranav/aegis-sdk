@@ -1,22 +1,26 @@
-# Aegis SDK
+# Aegis SDK and coding assistant plugins
 
-Python client for the hosted Aegis governance gateway, with integrations for
-OpenAI Agents and the Claude Agent SDK. This repository contains only client-side
-code. The governance engine, classifiers, policies, storage, API server, and
-dashboard are maintained separately in the private Aegis platform repository.
+Use Aegis to check a tool call before running it and screen the result before returning it to a model. You need a reachable [Aegis platform](https://github.com/piranav/aegis-platform-oss) and credentials from its administrator.
+
+| Integration | What to use |
+| --- | --- |
+| Custom Python runtime | [Gateway client](#custom-agent) |
+| OpenAI Agents | [Function tool guardrails](#openai-agents) |
+| Claude Agent SDK | [PreToolUse and PostToolUse hooks](#claude-agent-sdk) |
+| Claude Code or Codex | [Install the assistant plugin](plugins/aegis/README.md) with an invitation code. No Python package installation is needed. |
 
 ## Install
 
-Install the tagged source directly from GitHub:
+Use Python 3.11+ in a virtual environment. From this checkout, choose the command for your runtime.
 
-```bash
-pip install 'aegis-sdk @ git+https://github.com/piranav/aegis-sdk.git@v0.1.0'
-# Select an optional framework integration:
-pip install 'aegis-sdk[openai-agents] @ git+https://github.com/piranav/aegis-sdk.git@v0.1.0'
-pip install 'aegis-sdk[claude-agent] @ git+https://github.com/piranav/aegis-sdk.git@v0.1.0'
+```sh
+python -m pip install .
+python -m pip install '.[openai-agents]'
+python -m pip install '.[claude-agent]'
+python -m pip install '.[openai-agents,claude-agent]'
 ```
 
-The package has not been published to PyPI. Python 3.11 or newer is required.
+The adapter tests use OpenAI Agents 0.27.0 and Claude Agent SDK 0.2.193 with mocked gateway responses. For reproducible installations pin a reviewed Git commit and lock the resolved dependencies in your application.
 
 ## Configure
 
@@ -27,9 +31,12 @@ export AEGIS_API_URL=https://your-aegis-gateway.example
 export AEGIS_API_KEY=your-agent-api-key
 ```
 
-Use HTTPS for hosted gateways. `http://127.0.0.1:8080` is the default for local
+Use the final HTTPS endpoint. Redirects are rejected. Plain HTTP is limited to localhost, 127.0.0.1 and ::1. `http://127.0.0.1:8080` is the default for local
 platform development. The SDK sends the agent key as a bearer token. Keep keys
 out of source control.
+
+To verify the key without making a model request, run `python examples/custom_agent.py`.
+Check the decision in the dashboard audit log. A 401 or 403 means you should check the gateway, agent key and permissions. Stop the tool on gateway errors. Never print raw requests or credentials.
 
 ## Custom agent
 
@@ -283,19 +290,8 @@ inventory.record_usage([("mcp_server", "github"), ("tool", "create_issue")])
 See `examples/inventory_demo/` for a runnable agent with a local MCP server, a hosted
 connector, a skill, and a governed function tool.
 
-## Development
+## Development and security
 
-```bash
-pip install -e '.[dev,openai-agents,claude-agent]'
-ruff check .
-pytest -q
-python -m build
-```
-
-Tests use mocked gateway responses and do not require a private platform checkout
-or paid model requests. See [SECURITY.md](SECURITY.md) for security boundaries.
-
-## Licensing
-
-This repository is public for inspection. It retains the project's existing
-proprietary licensing; no open-source license is granted by publication alone.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for tests, builds and plugin checks.
+Read [SECURITY.md](SECURITY.md) before enabling telemetry or sending sensitive tool results.
+The SDK and plugins use the [MIT license](LICENSE).

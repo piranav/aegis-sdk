@@ -21,7 +21,7 @@ def test_evaluate_sends_bearer_key_and_parses_decision() -> None:
         return httpx.Response(200, json=_decision_payload(audit_id="audit-input-1"))
 
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_customer_key",
         transport=httpx.MockTransport(handler),
     )
@@ -59,7 +59,7 @@ def test_evaluate_result_sends_audit_correlation_payload() -> None:
         return httpx.Response(200, json=_decision_payload(audit_id="audit-input-1"))
 
     client = AegisGatewayClient(
-        "http://aegis.test/",
+        "https://aegis.test/",
         "aegk_customer_key",
         transport=httpx.MockTransport(handler),
     )
@@ -82,7 +82,7 @@ def test_evaluate_result_sends_audit_correlation_payload() -> None:
 @pytest.mark.parametrize("status_code", [401, 403, 429])
 def test_gateway_errors_include_status_and_detail(status_code: int) -> None:
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_bad_key",
         transport=httpx.MockTransport(
             lambda request: httpx.Response(status_code, json={"detail": "Rejected"})
@@ -101,7 +101,7 @@ def test_transport_timeout_raises_gateway_error() -> None:
         raise httpx.ReadTimeout("timed out", request=request)
 
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_timeout",
         transport=httpx.MockTransport(handler),
     )
@@ -120,7 +120,7 @@ def test_from_env_builds_client(monkeypatch: pytest.MonkeyPatch) -> None:
         seen["authorization"] = request.headers["authorization"]
         return httpx.Response(200, json=_decision_payload(audit_id="audit-input-1"))
 
-    monkeypatch.setenv("AEGIS_API_URL", "http://aegis.test/")
+    monkeypatch.setenv("AEGIS_API_URL", "https://aegis.test/")
     monkeypatch.setenv("AEGIS_API_KEY", "aegk_env_key")
     monkeypatch.setenv("AEGIS_GATEWAY_TIMEOUT_SECONDS", "45")
 
@@ -128,7 +128,7 @@ def test_from_env_builds_client(monkeypatch: pytest.MonkeyPatch) -> None:
     decision = client.evaluate({"agent_name": "a", "tool_name": "t", "tool_args": {}})
 
     assert decision.audit_id == "audit-input-1"
-    assert seen["url"] == "http://aegis.test/v1/evaluate"
+    assert seen["url"] == "https://aegis.test/v1/evaluate"
     assert seen["authorization"] == "Bearer aegk_env_key"
 
 
@@ -169,3 +169,26 @@ def _decision_payload(*, audit_id: str) -> dict:
         "total_ms": 2.0,
         "audit_id": audit_id,
     }
+
+
+@pytest.mark.parametrize(
+    "url", ["http://gateway.example", "https://a:b@host", "file:///tmp", "https://host?key=value"]
+)
+def test_rejects_unsafe_gateway(url):
+    with pytest.raises(ValueError):
+        AegisGatewayClient(url, "test")
+
+
+def test_redirect_is_rejected_even_for_redirecting_client():
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.host)
+        return httpx.Response(307, headers={"Location": "https://other.test/"})
+
+    with httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=True) as transport:
+        client = AegisGatewayClient("http://127.0.0.1:8080", "key", client=transport)
+        with pytest.raises(AegisGatewayError) as error:
+            client.evaluate({})
+    assert error.value.status_code == 307
+    assert calls == ["127.0.0.1"]

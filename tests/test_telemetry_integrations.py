@@ -48,7 +48,7 @@ async def test_openai_run_reports_one_session_shared_with_tool_guardrails() -> N
 
     evaluated: list[dict] = []
     gateway = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_key",
         transport=httpx.MockTransport(
             lambda request: (
@@ -236,7 +236,7 @@ def test_claude_call_is_timed_when_it_first_arrives() -> None:
 
 async def test_claude_prompt_hook_opens_the_turn_with_the_prompt() -> None:
     telemetry, exporter = recorder()
-    gateway = AegisGatewayClient("http://aegis.test", "aegk_key")
+    gateway = AegisGatewayClient("https://aegis.test", "aegk_key")
     hooks = AegisClaudeGatewayHooks(gateway, telemetry=telemetry)
 
     with bind_session(customer_id="acme"):

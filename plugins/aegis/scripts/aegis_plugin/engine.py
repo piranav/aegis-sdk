@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import socket
+import subprocess
 import time
 
 from aegis_plugin import VERSION
@@ -22,11 +23,14 @@ from aegis_plugin.adapters import (
     Output,
 )
 from aegis_plugin.client import ApiError, State, decode_code, request
+from aegis_plugin.confirm import DECLINED, call_key, final_agent_text, last_agent_text
 from aegis_plugin.inventory import manifest_digest
-from aegis_plugin.usage import chunks, read_usage, safe_path
+from aegis_plugin.usage import chunks, read_usage, safe_path, tracked_since
 
 # Hooks have short timeouts (Claude Code's SessionEnd allows a few seconds).
 USAGE_TIME_BUDGET_SECONDS = 1.5
+# Request and answer previews, as on the dashboard. AEGIS_CAPTURE_CONTENT=0 sends neither.
+PREVIEW_CHARS = 4000
 
 # "aegis connect <code>", "aegis status", "aegis disconnect", typed as a message. The
 # plugin answers these itself, so connection codes never reach the model provider.
@@ -73,6 +77,7 @@ class Engine:
                 "email": result.get("email"),
                 "failure_mode": result.get("failure_mode", "open"),
                 "connected_at": int(time.time()),
+                "tracked_since": result.get("tracked_since"),
             }
         )
         return (
@@ -116,9 +121,16 @@ class Engine:
             {"event": event, "client": client},
             creds["api_key"],
         )
+        changed = False
         mode = result.get("failure_mode")
         if mode in ("open", "closed") and mode != creds.get("failure_mode"):
             creds["failure_mode"] = mode
+            changed = True
+        tracked = result.get("tracked_since")
+        if isinstance(tracked, str) and tracked != creds.get("tracked_since"):
+            creds["tracked_since"] = tracked
+            changed = True
+        if changed:
             self.state.save(creds)
         return result
 
@@ -155,7 +167,7 @@ class Engine:
             return a.allow(event)
 
         if event.kind == STOP:
-            self.report_usage(creds, event)
+            self.report_usage(creds, event, turn=self.turn(event))
             return a.allow(event)
 
         if event.kind == SESSION_END:
@@ -168,6 +180,11 @@ class Engine:
             return a.allow(event)
 
         if event.kind == PROMPT:
+            # The person's latest message may answer a question the agent asked for Aegis.
+            store = self.state.confirmations(event.session_id)
+            store["_prompt"] = event.prompt[:4000]
+            store["_prompt_at"] = utc_now()
+            self.state.save_confirmations(event.session_id, store)
             body = {
                 "agent_name": a.tool,
                 "tool_name": "UserPromptSubmit",
@@ -178,18 +195,10 @@ class Engine:
             return self.decide(event, creds, "/v1/evaluate", body)
 
         if event.kind == PRE_TOOL:
-            body = {
-                "agent_name": a.tool,
-                "tool_name": event.tool_name or "unknown",
-                "tool_args": {
-                    **event.tool_input,
-                    "_aegis": {"tool": a.tool, "action": a.action(event), "paths": a.paths(event)},
-                },
-                "session_id": event.session_id,
-            }
-            return self.decide(event, creds, "/v1/evaluate", body)
+            return self.pre_tool(event, creds)
 
         if event.kind == POST_TOOL:
+            self.prompt_answered(event, creds)
             audit_id = self.state.recall_audit(event.session_id, event.tool_use_id)
             if not audit_id:
                 return a.allow(event)
@@ -222,8 +231,31 @@ class Engine:
         except Exception:  # noqa: BLE001 - the inventory must never hold up a session
             return
 
+    def turn(self, event: Event) -> dict | None:
+        """The finished turn's request and answer, shown with the session in Aegis."""
+        if not capture_content() or not event.session_id:
+            return None
+        store = self.state.confirmations(event.session_id)
+        request = str(store.get("_prompt") or "")
+        answer = event.last_message or final_agent_text(event.transcript_path) or ""
+        if not request and not answer:
+            return None
+        return {
+            "type": "session.turn",
+            "session_id": event.session_id,
+            "occurred_at": store.get("_prompt_at") or utc_now(),
+            "input": request[:PREVIEW_CHARS] or None,
+            "output": answer[:PREVIEW_CHARS] or None,
+        }
+
     def report_usage(
-        self, creds: dict, event: Event, *, opening: bool = False, final: bool = False
+        self,
+        creds: dict,
+        event: Event,
+        *,
+        opening: bool = False,
+        final: bool = False,
+        turn: dict | None = None,
     ) -> None:
         """Send model calls the assistant recorded since the last report. Best effort.
 
@@ -233,7 +265,7 @@ class Engine:
         fmt = self.adapter.transcript
         if fmt is None or not event.session_id:
             return
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = utc_now()
         events = []
         if opening:
             events.append(
@@ -245,6 +277,10 @@ class Engine:
                 }
             )
         cursor = self.state.usage_cursor(event.session_id)
+        # Only usage from after this assistant first connected (Aegis says when, across
+        # reconnects): resuming an older session must not report the weeks of work it
+        # holds from before Aegis was set up.
+        since = tracked_since(creds)
         batch = None
         if safe_path(event.transcript_path):
             # Catch up in bounded reads until the end of the file or the time budget, so
@@ -258,6 +294,7 @@ class Engine:
                     cursor,
                     hook_model=event.model,
                     final=final,
+                    since=since,
                 )
                 if step is None or step.offset == int(cursor.get("offset") or 0):
                     break
@@ -266,6 +303,8 @@ class Engine:
                 cursor = {"offset": step.offset, "model": step.model, **step.links}
                 if step.at_end:
                     break
+        if turn:
+            events.append(turn)
         if final:
             events.append(
                 {"type": "session.end", "session_id": event.session_id, "occurred_at": now}
@@ -284,11 +323,123 @@ class Engine:
                 event.session_id, {"offset": batch.offset, "model": batch.model, **batch.links}
             )
 
+    def tool_body(self, event: Event) -> dict:
+        a = self.adapter
+        facts = {"tool": a.tool, "action": a.action(event), "paths": a.paths(event)}
+        commands = a.commands(event)
+        if commands:
+            facts["commands"] = commands
+            # Git rules check the branch a commit or push lands on, which a plain
+            # `git commit` doesn't name: report the checked-out one.
+            branch = current_branch(event.cwd) if any("git" in c for c in commands) else ""
+            if branch:
+                facts["branch"] = branch
+        return {
+            "agent_name": a.tool,
+            "tool_name": event.tool_name or "unknown",
+            "tool_args": {**event.tool_input, "_aegis": facts},
+            "session_id": event.session_id,
+        }
+
+    # -------------------------------------------------------- confirmations
+
+    def pre_tool(self, event: Event, creds: dict) -> Output:
+        """Evaluate a tool call. When a rule holds it for the person's OK: show the
+        assistant's permission prompt if it has one, else have the agent ask in the chat
+        and relay the person's next message as their answer."""
+        a, sid = self.adapter, event.session_id
+        store = self.state.confirmations(sid)
+        latest = store.get("_prompt")
+        key = call_key(event.tool_name, event.tool_input)
+        pending = store.get(key)
+        body = self.tool_body(event)
+        if pending and latest and latest != pending.get("asked_after"):
+            status = self.answer(creds, pending["id"], latest)
+            if status == "approved":
+                body["confirmation_id"] = store.pop(key)["id"]
+            elif status == "declined":
+                store.pop(key)
+                self.state.save_confirmations(sid, store)
+                return a.deny(event, DECLINED)
+            else:
+                pending["asked_after"] = latest  # Not a clear answer: wait for the next.
+            self.state.save_confirmations(sid, store)
+        try:
+            result = request(creds["api_url"], "/v1/evaluate", body, creds["api_key"])
+        except ApiError as exc:
+            return self.unavailable(event, creds, exc)
+        confirmation = result.get("confirmation")
+        if result.get("decision") != "escalate" or not confirmation:
+            return self.verdict(event, creds, result)
+        if a.can_prompt(event) and event.tool_use_id:
+            store[f"use:{event.tool_use_id}"] = {"id": confirmation["id"]}
+            self.state.save_confirmations(sid, store)
+            return a.ask(event, f"[Aegis] {confirmation['question']}")
+        if not pending and latest:
+            # The agent may have asked in its own words, and the person answered already.
+            question = last_agent_text(event.transcript_path)
+            if question and "?" in question:
+                if self.answer(creds, confirmation["id"], latest, question) == "approved":
+                    body["confirmation_id"] = confirmation["id"]
+                    try:
+                        result = request(creds["api_url"], "/v1/evaluate", body, creds["api_key"])
+                    except ApiError as exc:
+                        return self.unavailable(event, creds, exc)
+                    confirmation = result.get("confirmation")
+                    if result.get("decision") != "escalate" or not confirmation:
+                        return self.verdict(event, creds, result)
+        store[key] = {"id": confirmation["id"], "asked_after": latest}
+        self.state.save_confirmations(sid, store)
+        return a.deny(event, confirmation["agent_instruction"])
+
+    def prompt_answered(self, event: Event, creds: dict) -> None:
+        """The call ran after the assistant's permission prompt, so the person allowed it:
+        tell Aegis, and re-check the call as approved so its result is checked against it."""
+        store = self.state.confirmations(event.session_id)
+        asked = store.pop(f"use:{event.tool_use_id}", None)
+        if not asked:
+            return
+        self.state.save_confirmations(event.session_id, store)
+        if self.answer(creds, asked["id"], "approved", source="assistant_prompt") != "approved":
+            return
+        body = {**self.tool_body(event), "confirmation_id": asked["id"]}
+        try:
+            result = request(creds["api_url"], "/v1/evaluate", body, creds["api_key"])
+        except ApiError:
+            return
+        if result.get("audit_id"):
+            self.state.remember_audit(event.session_id, event.tool_use_id, result["audit_id"])
+
+    def answer(
+        self,
+        creds: dict,
+        confirmation_id: str,
+        message: str,
+        agent_question: str | None = None,
+        source: str = "conversation",
+    ) -> str:
+        body = {"message": message[:4000], "source": source}
+        if agent_question:
+            body["agent_question"] = agent_question[:4000]
+        try:
+            reply = request(
+                creds["api_url"],
+                f"/v1/confirmations/{confirmation_id}/reply",
+                body,
+                creds["api_key"],
+            )
+        except ApiError:
+            return "error"
+        return str(reply.get("status") or "pending")
+
     def decide(self, event: Event, creds: dict, path: str, body: dict) -> Output:
         try:
             result = request(creds["api_url"], path, body, creds["api_key"])
         except ApiError as exc:
             return self.unavailable(event, creds, exc)
+        return self.verdict(event, creds, result)
+
+    def verdict(self, event: Event, creds: dict, result: dict) -> Output:
         if event.kind == PRE_TOOL and result.get("audit_id") and event.tool_use_id:
             self.state.remember_audit(event.session_id, event.tool_use_id, result["audit_id"])
         verdict = result.get("decision")
@@ -330,11 +481,39 @@ class Engine:
         return a.notify(event, message)
 
 
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def capture_content() -> bool:
+    """Whether turn previews are sent. Prompt evaluation is independent."""
+    return os.environ.get("AEGIS_CAPTURE_CONTENT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def explain(result: dict) -> str:
-    violations = "; ".join(result.get("violations") or []) or "Blocked by an organization rule"
-    text = f"[Aegis] {violations}"
+    reasons = [v.strip().rstrip(".") for v in result.get("violations") or [] if v.strip()]
+    text = "[Aegis] " + ("; ".join(reasons) or "Blocked by an organization rule")
     if result.get("support_message"):
         text += f". {result['support_message']}"
     if result.get("support_email"):
         text += f" ({result['support_email']})"
     return text
+
+
+def current_branch(cwd: str) -> str:
+    """The branch checked out in ``cwd``, or "" outside a repository or on a detached HEAD."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", cwd or ".", "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""

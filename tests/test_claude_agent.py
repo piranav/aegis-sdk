@@ -72,7 +72,7 @@ async def test_claude_gateway_hooks_call_dashboard_api() -> None:
         return httpx.Response(404, json={"detail": "not found"})
 
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_dashboard_key",
         transport=httpx.MockTransport(handler),
     )
@@ -103,7 +103,7 @@ async def test_claude_gateway_hooks_call_dashboard_api() -> None:
 @pytest.mark.asyncio
 async def test_claude_gateway_pre_tool_denial_blocks_tool() -> None:
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_dashboard_key",
         transport=httpx.MockTransport(
             lambda request: httpx.Response(
@@ -152,7 +152,7 @@ async def test_claude_gateway_output_denial_replaces_tool_output() -> None:
         )
 
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_dashboard_key",
         transport=httpx.MockTransport(handler),
     )
@@ -178,7 +178,7 @@ async def test_claude_gateway_output_denial_replaces_tool_output() -> None:
 @pytest.mark.asyncio
 async def test_claude_gateway_missing_pre_state_fails_closed() -> None:
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_dashboard_key",
         transport=httpx.MockTransport(lambda request: httpx.Response(200)),
     )
@@ -194,7 +194,7 @@ async def test_claude_gateway_missing_pre_state_fails_closed() -> None:
 @pytest.mark.asyncio
 async def test_claude_gateway_errors_fail_closed() -> None:
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_bad_key",
         transport=httpx.MockTransport(
             lambda request: httpx.Response(401, json={"detail": "Invalid API key"})
@@ -231,7 +231,7 @@ def test_gateway_provider_lazily_imports_claude_and_merges_existing_hooks(
     )
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_module)
     client = AegisGatewayClient(
-        "http://aegis.test",
+        "https://aegis.test",
         "aegk_dashboard_key",
         transport=httpx.MockTransport(lambda request: httpx.Response(200)),
     )
@@ -317,7 +317,7 @@ async def test_claude_escalation_asks_the_user_and_their_next_prompt_answers() -
         return httpx.Response(200, json=held)
 
     hooks = AegisClaudeGatewayHooks(
-        AegisGatewayClient("http://aegis.test", "k", transport=httpx.MockTransport(handler))
+        AegisGatewayClient("https://aegis.test", "k", transport=httpx.MockTransport(handler))
     )
     await hooks.user_prompt_submit({"session_id": "session-1", "prompt": "clean up"}, None, None)
     held = await hooks.pre_tool_use(_pre_input(tool_name="delete_records"), "tool-use-1", None)
